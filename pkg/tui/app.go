@@ -1,59 +1,69 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/alecthomas/chroma/v2/quick"
 	"github.com/ardanlabs/kronk/sdk/kronk"
 	"github.com/ardanlabs/kronk/sdk/kronk/model"
 	"github.com/ardanlabs/kronk/sdk/tools/defaults"
 	"github.com/ardanlabs/kronk/sdk/tools/libs"
 	"github.com/ardanlabs/kronk/sdk/tools/models"
 	"github.com/charmbracelet/bubbles/viewport"
+	"github.com/go-enry/go-enry/v2"
 	"github.com/yourorg/waka/internal/logger"
 	"github.com/yourorg/waka/pkg/localai"
 	"github.com/yourorg/waka/pkg/rag"
 	"github.com/yourorg/waka/pkg/tui/textarea"
 )
 
+// Spinner frames for loading animation
+var spinnerFrames = []string{" ⠋ ", " ⠙ ", " ⠹ ", " ⠸ ", " ⠼ ", " ⠴ ", " ⠦ ", " ⠧ ", " ⠇", " ⠏ "}
+
 // Styles
 var (
 	titleStyle = lipgloss.NewStyle().
 			Bold(true).
 			Foreground(lipgloss.Color("#FAFAFA")).
-			Background(lipgloss.Color("#7D56F4")).
-			Padding(0, 1).
-			MarginRight(1)
+			Background(lipgloss.Color("#7D56F4"))
 
 	subtitleStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#888888")).
 			Italic(true)
 
 	messageStyle = lipgloss.NewStyle().
-			Padding(1, 0)
+			Background(lipgloss.Color("#1F1F1F"))
 
 	userMessageStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.Color("#2A9D8F")).
-				Bold(true)
+				Bold(true).
+				Background(lipgloss.Color("#1F1F1F"))
 
 	assistantMessageStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#FFFFFF"))
+				Foreground(lipgloss.Color("#FFFFFF")).
+				Background(lipgloss.Color("#1F1F1F"))
 
 	reasoningStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#3B3B3B")).
-			Italic(true)
+			Italic(true).
+			Background(lipgloss.Color("#1F1F1F"))
 
 	errorStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#FF0000")).
-			Bold(true)
+			Bold(true).
+			Background(lipgloss.Color("#1F1F1F"))
 
 	helpStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#666666")).
-			Italic(true)
+			Italic(true).
+			Background(lipgloss.Color("#1F1F1F"))
 )
 
 // Message represents a chat message.
@@ -74,6 +84,8 @@ type Model struct {
 	isStreaming   bool
 	localAIClient *localai.Client
 	isLoading     bool
+	spinnerFrame  int          // for loading spinner
+	streamSpinner int          // for streaming spinner
 	program       *tea.Program // set via SetProgram after tea.NewProgram
 	// RAG configuration
 	ragEnabled  bool
@@ -122,34 +134,24 @@ func New() *Model {
 	} else {
 		logger.Debug("TUI: Local AI client created successfully")
 	}
-	inputStyle := textarea.Style{
-		Base:        lipgloss.NewStyle().Background(lipgloss.Color("#1F1F1F")),
-		Cursor:      lipgloss.NewStyle().Foreground(lipgloss.Color("#2A9D8F")).Bold(true),
-		Placeholder: lipgloss.NewStyle().Foreground(lipgloss.Color("#3B3B3B")),
-		Border:      lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#3B3B3B")),
-	}
-	// Create textarea
+
+	// Create textarea with bubbles v2
 	input := textarea.New()
 	input.SetPlaceholder("Type your message...")
 	input.SetWidth(60)
 	input.SetHeight(4)
-	input.SetStyle(inputStyle)
-	input.Focus()
 
 	// Create viewport for scrollable messages
 	vp := viewport.New(80, 20)
 
 	m := &Model{
-		messages: []Message{
-			{
-				Role:    "system",
-				Content: "🦅 Welcome to waka! Your local AI-powered CLI agent.\n⏳ Loading model...",
-			},
-		},
+		messages:      []Message{},
 		input:         &input,
 		viewport:      vp,
 		localAIClient: client,
 		isLoading:     true,
+		spinnerFrame:  0,
+		streamSpinner: 0,
 		// RAG configuration
 		ragEnabled:  true, // Enabled for codebase-aware chat
 		ragIndexDir: ".waka/index",
@@ -246,10 +248,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.viewport.Height = viewportHeight
 		// Auto-scroll to bottom on resize
 		m.viewport.GotoBottom()
+		// Start spinner tick if loading
+		if m.isLoading {
+			return m, tick()
+		}
 		return m, nil
 
 	case tickMsg:
-		return m, tick()
+		if m.isLoading {
+			// Animate spinner
+			m.spinnerFrame = (m.spinnerFrame + 1) % len(spinnerFrames)
+			return m, tick()
+		}
+		return m, nil
 
 	case loadCompleteMsg:
 		if msg.err != nil {
@@ -263,7 +274,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.isLoading = false
 			m.messages = append(m.messages, Message{
 				Role:    "system",
-				Content: "✓ Model loaded! Ready to chat.",
+				Content: "",
 			})
 			m.input.Focus()
 
@@ -296,6 +307,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
+		// Animate streaming spinner
+		m.streamSpinner = (m.streamSpinner + 1) % len(spinnerFrames)
 		// Auto-scroll to bottom when receiving tokens
 		m.viewport.GotoBottom()
 		return m, nil
@@ -303,6 +316,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case streamDoneMsg:
 		logger.Debug("TUI Update: streamDoneMsg")
 		m.isStreaming = false
+		m.streamSpinner = 0
 		// Auto-scroll to bottom when streaming is done
 		m.viewport.GotoBottom()
 		return m, nil
@@ -326,12 +340,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	// Update textarea and capture the updated state
-	if updatedModel, _ := m.input.Update(msg); updatedModel != nil {
+	updatedModel, cmd := m.input.Update(msg)
+	if updatedModel != nil {
 		if updatedTextArea, ok := updatedModel.(*textarea.TextArea); ok {
 			m.input = updatedTextArea
 		}
 	}
-	return m, nil
+	return m, cmd
 }
 
 // submitMessage adds the user message and kicks off the AI response.
@@ -480,28 +495,40 @@ func (m *Model) View() tea.View {
 	// Render header
 	header := m.renderHeader()
 
-	// Render messages through viewport (scrollable area)
-	messagesContent := m.renderMessages()
-	m.viewport.SetContent(messagesContent)
-	messages := m.viewport.View()
+	// Render loading message with spinner or messages through viewport
+	var messages string
+	if m.isLoading {
+		spinnerChar := spinnerFrames[m.spinnerFrame]
+		loadingText := fmt.Sprintf("%s Loading model...", spinnerChar)
+		loadingStyle := lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#888888")).
+			Background(lipgloss.Color("#1F1F1F"))
+		messages = loadingStyle.Render(loadingText)
+	} else {
+		messagesContent := m.renderMessages()
+		m.viewport.SetContent(messagesContent)
+		messages = m.viewport.View()
+	}
 
 	// Render input area at the bottom (only when model is loaded)
 	var inputSection string
 	if !m.isLoading {
-		inputSection = m.renderInput() + "\n" + helpStyle.Render("PgUp/PgDown: scroll • Ctrl+J: new line • Enter: send • Ctrl+C: quit")
+		helpText := helpStyle.Width(m.width).Render("PgUp/PgDown: scroll • Ctrl+J: new line • Enter: send • Ctrl+C: quit")
+		inputView := m.renderInput()
+		inputSection = inputView + "\n" + helpText
 	}
 
 	// Build layout: header + viewport messages + input (fixed at bottom)
 	var layout strings.Builder
 	layout.WriteString(header)
-	layout.WriteString("\n")
+	layout.WriteString("\n\n")
 	layout.WriteString(messages)
 	layout.WriteString("\n")
 	if !m.isLoading {
 		layout.WriteString(inputSection)
 	}
 
-	// Apply background color and fill the entire screen
+	// Apply background color and fill the entire screen with padding
 	viewContent := lipgloss.NewStyle().
 		Background(lipgloss.Color("#1F1F1F")).
 		Width(m.width).
@@ -514,40 +541,320 @@ func (m *Model) View() tea.View {
 }
 
 func (m *Model) renderHeader() string {
-	return titleStyle.Render("🦅 waka") + subtitleStyle.Render("Local AI-powered CLI agent")
+	header := titleStyle.Render("waka") + subtitleStyle.Render("Local AI-powered CLI agent")
+	return lipgloss.NewStyle().Background(lipgloss.Color("#1F1F1F")).Width(m.width).Render(header)
 }
 
 func (m *Model) renderMessages() string {
-	var b strings.Builder
+	var lines []string
+
 	for _, msg := range m.messages {
-		b.WriteString(m.renderMessage(msg))
-		b.WriteString("\n")
+		rendered := m.renderMessage(msg)
+		lines = append(lines, strings.Split(rendered, "\n")...)
 	}
-	return b.String()
+
+	// Fill remaining space with empty styled lines
+	for len(lines) < m.viewport.Height {
+		lines = append(lines,
+			lipgloss.NewStyle().
+				Background(lipgloss.Color("#1F1F1F")).
+				Width(m.viewport.Width).
+				Render(""),
+		)
+	}
+
+	return strings.Join(lines, "\n")
 }
 
 func (m *Model) renderMessage(msg Message) string {
+	// Get spinner character - only show for the last message during streaming
+	streamSpinnerChar := ""
+	isLastMessage := len(m.messages) > 0 && m.messages[len(m.messages)-1].Role == "assistant"
+	if m.isStreaming && isLastMessage && m.streamSpinner < len(spinnerFrames) {
+		streamSpinnerChar = " " + spinnerFrames[m.streamSpinner]
+	}
+
 	switch msg.Role {
 	case "user":
-		return wrapText(userMessageStyle.Render("You: "+msg.Content), m.width-4)
+		return wrapTextWithBG(userMessageStyle, ":"+msg.Content, m.width-12)
 	case "assistant":
 		content := msg.Content
 		if strings.Contains(content, "[REASONING]") {
 			parts := strings.SplitN(content, "[/REASONING]\n\n", 2)
 			if len(parts) == 2 {
 				reasoning := strings.TrimPrefix(parts[0], "[REASONING]")
-				return wrapText(reasoningStyle.Render("🤔 Thinking:\n"+reasoning), m.width-4) + "\n\n" +
-					wrapText(assistantMessageStyle.Render("Waka: "+parts[1]), m.width-4)
+				thinkingLabel := streamSpinnerChar + ":\n"
+				assistantLabel := streamSpinnerChar + ": "
+				return wrapTextWithBG(reasoningStyle, thinkingLabel+reasoning, m.width-12) + "\n\n" +
+					wrapTextWithBG(assistantMessageStyle, assistantLabel+highlightCode(parts[1]), m.width-12)
 			}
 		}
-		return wrapText(assistantMessageStyle.Render("Waka: "+content), m.width-4)
+		assistantLabel := "Waka" + streamSpinnerChar + ": "
+		return wrapTextWithBG(assistantMessageStyle, assistantLabel+highlightCode(content), m.width-12)
 	case "system":
-		return wrapText(messageStyle.Render(msg.Content), m.width-4)
+		return wrapTextWithBG(messageStyle, msg.Content, m.width-12)
 	case "error":
-		return wrapText(errorStyle.Render("Error: "+msg.Content), m.width-4)
+		return wrapTextWithBG(errorStyle, "Error: "+msg.Content, m.width-12)
 	default:
 		return msg.Content
 	}
+}
+
+// highlightCode applies syntax highlighting to code blocks and markdown
+func highlightCode(text string) string {
+	// First, handle code blocks with language specification
+	codeBlockStart := strings.Index(text, "```")
+	if codeBlockStart != -1 {
+		var result strings.Builder
+		remaining := text
+
+		for {
+			start := strings.Index(remaining, "```")
+			if start == -1 {
+				result.WriteString(remaining)
+				break
+			}
+
+			// Add text before code block (with markdown highlighting)
+			result.WriteString(highlightMarkdown(remaining[:start]))
+
+			// Find end of code block
+			afterStart := remaining[start+3:]
+			end := strings.Index(afterStart, "```")
+			if end == -1 {
+				result.WriteString(remaining[start:])
+				break
+			}
+
+			// Extract language and code
+			codeContent := afterStart[:end]
+			lines := strings.Split(codeContent, "\n")
+
+			// First line might be language identifier
+			language := ""
+			codeLines := lines
+			if len(lines) > 0 && !strings.Contains(lines[0], " ") && lines[0] != "" {
+				language = lines[0]
+				codeLines = lines[1:]
+			}
+
+			// Render code block with styling
+			result.WriteString(renderCodeBlock(codeLines, language))
+
+			// Continue after code block
+			remaining = afterStart[end+3:]
+		}
+
+		return result.String()
+	}
+
+	// No code blocks, just highlight markdown
+	return highlightMarkdown(text)
+}
+
+// highlightMarkdown applies markdown-style highlighting
+func highlightMarkdown(text string) string {
+	var result strings.Builder
+	lines := strings.Split(text, "\n")
+
+	for i, line := range lines {
+		if i > 0 {
+			result.WriteString("\n")
+		}
+		result.WriteString(highlightMarkdownLine(line))
+	}
+
+	return result.String()
+}
+
+// highlightMarkdownLine highlights a single markdown line
+func highlightMarkdownLine(line string) string {
+	// Headers
+	if strings.HasPrefix(line, "### ") {
+		return lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#56B6C2")).
+			Bold(true).
+			Render(line)
+	}
+	if strings.HasPrefix(line, "## ") {
+		return lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#61AFEF")).
+			Bold(true).
+			Render(line)
+	}
+	if strings.HasPrefix(line, "# ") {
+		return lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#C678DD")).
+			Bold(true).
+			Render(line)
+	}
+
+	// List items
+	if strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "* ") {
+		return lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#ABB2BF")).
+			Render(line)
+	}
+
+	// Numbered lists
+	if len(line) > 2 && line[1] == '.' && line[0] >= '0' && line[0] <= '9' {
+		return lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#ABB2BF")).
+			Render(line)
+	}
+
+	// Bold text (**text** or __text__)
+	boldPattern := regexp.MustCompile(`\*\*(.+?)\*\*|__(.+?)__`)
+	line = boldPattern.ReplaceAllStringFunc(line, func(match string) string {
+		content := strings.Trim(match, "*_")
+		return lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#E5C07B")).
+			Bold(true).
+			Render(content)
+	})
+
+	// Inline code (`code`)
+	codePattern := regexp.MustCompile("`([^`]+)`")
+	line = codePattern.ReplaceAllStringFunc(line, func(match string) string {
+		content := strings.Trim(match, "`")
+		return lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#98C379")).
+			Background(lipgloss.Color("#2D2D2D")).
+			Render("`" + content + "`")
+	})
+
+	// Italic text (*text* or _text_)
+	italicPattern := regexp.MustCompile(`\*([^*]+)\*|_([^_]+)_`)
+	line = italicPattern.ReplaceAllStringFunc(line, func(match string) string {
+		content := strings.Trim(match, "*_")
+		return lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#C678DD")).
+			Italic(true).
+			Render(content)
+	})
+
+	return lipgloss.NewStyle().Render(line)
+}
+
+// Code block syntax highlighting colors
+const (
+	codeBgColor = "#2D2D2D"
+	borderColor = "#7D56F4"
+)
+
+// highlightCodeBlock uses chroma for proper syntax highlighting
+func highlightCodeBlock(code, language string) string {
+	// Detect language if not specified
+	if language == "" || language == "text" {
+		language = detectLanguageFromCode(code)
+	}
+
+	// Use chroma's quick highlight for terminal output
+	var buf bytes.Buffer
+	err := quick.Highlight(&buf, code, language, "terminal256", "dracula")
+	if err != nil {
+		// Fallback to plain text
+		return code
+	}
+
+	return buf.String()
+}
+
+// detectLanguageFromCode detects the programming language from code
+func detectLanguageFromCode(code string) string {
+	if code == "" {
+		return "text"
+	}
+	language := enry.GetLanguage("", []byte(code))
+	if language == enry.OtherLanguage {
+		return "text"
+	}
+	return strings.ToLower(language)
+}
+
+// renderCodeBlock renders a code block with syntax highlighting
+func renderCodeBlock(lines []string, language string) string {
+	// Join lines for highlighting
+	code := strings.Join(lines, "\n")
+
+	// Highlight using chroma
+	highlighted := highlightCodeBlock(code, language)
+
+	var b strings.Builder
+
+	// Top border with language
+	headerStyle := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder(), true, false, false, false).
+		BorderForeground(lipgloss.Color(borderColor)).
+		Background(lipgloss.Color(codeBgColor)).
+		Foreground(lipgloss.Color("#888888"))
+	b.WriteString(headerStyle.Render(" " + language + " "))
+	b.WriteString("\n")
+
+	// Code content (already highlighted with ANSI codes)
+	b.WriteString(lipgloss.NewStyle().
+		Background(lipgloss.Color(codeBgColor)).
+		Render(highlighted))
+	b.WriteString("\n")
+
+	// Bottom border
+	footerStyle := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder(), false, false, true, false).
+		BorderForeground(lipgloss.Color(borderColor)).
+		Background(lipgloss.Color(codeBgColor))
+	b.WriteString(footerStyle.Render(""))
+
+	return b.String()
+}
+
+// highlightCodeLine is deprecated - using highlightCodeBlock instead
+func highlightCodeLine(line, language string) string {
+	return line
+}
+
+// wrapTextWithBG wraps text and applies background to full width
+func wrapTextWithBG(style lipgloss.Style, text string, maxWidth int) string {
+	if maxWidth <= 0 {
+		return style.Render(text)
+	}
+
+	// Split text into lines
+	lines := strings.Split(text, "\n")
+	var wrappedLines []string
+
+	for _, line := range lines {
+		// Word wrap each line
+		words := strings.Fields(line)
+		if len(words) == 0 {
+			wrappedLines = append(wrappedLines, "")
+			continue
+		}
+
+		var currentLine string
+		for _, word := range words {
+			testLine := currentLine
+			if testLine == "" {
+				testLine = word
+			} else {
+				testLine = currentLine + " " + word
+			}
+
+			if len(testLine) > maxWidth {
+				if currentLine != "" {
+					wrappedLines = append(wrappedLines, style.Width(maxWidth).Render(currentLine))
+				}
+				currentLine = word
+			} else {
+				currentLine = testLine
+			}
+		}
+
+		if currentLine != "" {
+			wrappedLines = append(wrappedLines, style.Width(maxWidth).Render(currentLine))
+		}
+	}
+
+	return strings.Join(wrappedLines, "\n")
 }
 
 // wrapText wraps text to fit within max width
@@ -590,15 +897,20 @@ func wrapText(text string, maxWidth int) string {
 }
 
 func (m *Model) renderInput() string {
-	// Constrain textarea width to prevent overflow
 	maxWidth := m.width - 4
 	if maxWidth < 20 {
 		maxWidth = 20
 	}
+
 	m.input.SetWidth(maxWidth)
 
-	inputView := m.input.View()
-	return inputView.Content
+	inputView := m.input.ViewString()
+
+	// Wrap with full-width background
+	return lipgloss.NewStyle().
+		Background(lipgloss.Color("#1F1F1F")).
+		Width(m.width).
+		Render(inputView)
 }
 
 // GetClient returns the local AI client.

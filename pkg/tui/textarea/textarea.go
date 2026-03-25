@@ -29,7 +29,7 @@ type Style struct {
 	Base         lipgloss.Style
 	Cursor       lipgloss.Style
 	Placeholder  lipgloss.Style
-	LineNumber   lipgloss.Style // Not used but available
+	LineNumber   lipgloss.Style
 	Border       lipgloss.Style
 }
 
@@ -37,17 +37,19 @@ type Style struct {
 func DefaultStyle() Style {
 	border := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("62"))
+		BorderForeground(lipgloss.Color("62")).
+		Background(lipgloss.Color("#1F1F1F"))
 
 	lineNumber := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("241")).
+		Foreground(lipgloss.Color("#00FF8D")).
+		Background(lipgloss.Color("#1F1F1F")).
 		Width(3).
 		Align(lipgloss.Right)
 
 	return Style{
-		Base:        lipgloss.NewStyle(),
-		Cursor:      lipgloss.NewStyle().Foreground(lipgloss.Color("212")).Bold(true),
-		Placeholder: lipgloss.NewStyle().Foreground(lipgloss.Color("241")),
+		Base:        lipgloss.NewStyle().Background(lipgloss.Color("#1F1F1F")),
+		Cursor:      lipgloss.NewStyle().Foreground(lipgloss.Color("#FF007F")).Bold(true).Background(lipgloss.Color("#1F1F1F")),
+		Placeholder: lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Background(lipgloss.Color("#1F1F1F")),
 		Border:      border,
 		LineNumber:  lineNumber,
 	}
@@ -118,9 +120,8 @@ func (t *TextArea) Focused() bool {
 
 // SetWidth sets the width
 func (t *TextArea) SetWidth(w int) {
-	// Subtract 4 chars for line numbers (2 digits + space + padding)
 	t.width = w
-	t.viewport.Width = w - 4
+	t.viewport.Width = w
 	t.updateViewport()
 }
 
@@ -157,22 +158,25 @@ func (t *TextArea) renderLines() string {
 			b.WriteString("\n")
 		}
 
-		// Add line number
-		lineNum := t.style.LineNumber.Render(fmt.Sprintf("%2d", i+1))
+		// Add line number with background
+		lineNumStyle := t.style.LineNumber
+		lineNum := lineNumStyle.Render(fmt.Sprintf("%2d", i+1))
 		b.WriteString(lineNum)
 		b.WriteString(" ")
 
-		// Render line with cursor
+		// Render line with cursor and full width background
 		rendered := t.renderLine(line, i)
 		b.WriteString(rendered)
 	}
 
 	// If empty and has placeholder
 	if len(t.lines) == 1 && t.lines[0] == "" && t.placeholder != "" {
-		lineNum := t.style.LineNumber.Render(" 1")
+		lineNumStyle := t.style.LineNumber
+		lineNum := lineNumStyle.Render(" 1")
 		b.WriteString(lineNum)
 		b.WriteString(" ")
-		b.WriteString(t.style.Placeholder.Render(t.placeholder))
+		placeholderStyle := t.style.Placeholder
+		b.WriteString(placeholderStyle.Render(t.placeholder))
 	}
 
 	return b.String()
@@ -180,34 +184,13 @@ func (t *TextArea) renderLines() string {
 
 // renderLine renders a single line with cursor
 func (t *TextArea) renderLine(line string, rowNum int) string {
-	// Handle cursor position
-	if rowNum == t.cursorRow {
-		// Split line at cursor
-		left := ""
-		right := line
-		if t.cursorCol > 0 && t.cursorCol <= len(line) {
-			left = line[:t.cursorCol]
-			right = line[t.cursorCol:]
-		} else if t.cursorCol == 0 {
-			// Cursor at beginning
-			return t.cursor.View() + t.style.Base.Render(right)
-		} else {
-			// Cursor at end
-			return t.style.Base.Render(line) + t.cursor.View()
-		}
-
-		return t.style.Base.Render(left) + t.cursor.View() + t.style.Base.Render(right)
-	}
-
-	return t.style.Base.Render(line)
+	// Fill entire line width with background
+	return t.style.Base.Width(t.viewport.Width).Render(line)
 }
 
 // ensureCursorVisible ensures the cursor is visible in the viewport
 func (t *TextArea) ensureCursorVisible() {
-	// Calculate cursor Y position
 	targetY := t.cursorRow
-
-	// Scroll viewport if needed
 	if targetY < t.viewport.YOffset {
 		t.viewport.SetYOffset(targetY)
 	} else if targetY >= t.viewport.YOffset+t.viewport.Height {
@@ -218,15 +201,12 @@ func (t *TextArea) ensureCursorVisible() {
 // insertChar inserts a character at cursor position
 func (t *TextArea) insertChar(char rune) {
 	line := t.lines[t.cursorRow]
-
-	// Insert character
 	left := ""
 	right := line
 	if t.cursorCol > 0 && t.cursorCol <= len(line) {
 		left = line[:t.cursorCol]
 		right = line[t.cursorCol:]
 	}
-
 	t.lines[t.cursorRow] = left + string(char) + right
 	t.cursorCol++
 	t.updateViewport()
@@ -235,24 +215,17 @@ func (t *TextArea) insertChar(char rune) {
 // newLine creates a new line at cursor position
 func (t *TextArea) newLine() {
 	line := t.lines[t.cursorRow]
-
-	// Split line at cursor
 	left := ""
 	right := line
 	if t.cursorCol > 0 && t.cursorCol <= len(line) {
 		left = line[:t.cursorCol]
 		right = line[t.cursorCol:]
 	}
-
-	// Replace current line with left part
 	t.lines[t.cursorRow] = left
-
-	// Insert new line with right part
 	newLines := make([]string, 0, len(t.lines)+1)
 	newLines = append(newLines, t.lines[:t.cursorRow+1]...)
 	newLines = append(newLines, right)
 	newLines = append(newLines, t.lines[t.cursorRow+1:]...)
-
 	t.lines = newLines
 	t.cursorRow++
 	t.cursorCol = 0
@@ -264,14 +237,11 @@ func (t *TextArea) deleteChar() {
 	if t.cursorRow >= len(t.lines) {
 		return
 	}
-
 	line := t.lines[t.cursorRow]
 	if t.cursorCol < len(line) {
-		// Delete character to the right
 		t.lines[t.cursorRow] = line[:t.cursorCol] + line[t.cursorCol+1:]
 		t.updateViewport()
 	} else if t.cursorRow < len(t.lines)-1 {
-		// Merge with next line
 		nextLine := t.lines[t.cursorRow+1]
 		t.lines[t.cursorRow] = line + nextLine
 		t.lines = append(t.lines[:t.cursorRow+1], t.lines[t.cursorRow+2:]...)
@@ -284,15 +254,12 @@ func (t *TextArea) backspace() {
 	if t.cursorRow >= len(t.lines) {
 		return
 	}
-
 	if t.cursorCol > 0 {
-		// Delete character to the left
 		line := t.lines[t.cursorRow]
 		t.lines[t.cursorRow] = line[:t.cursorCol-1] + line[t.cursorCol:]
 		t.cursorCol--
 		t.updateViewport()
 	} else if t.cursorRow > 0 {
-		// Merge with previous line
 		prevLine := t.lines[t.cursorRow-1]
 		currLine := t.lines[t.cursorRow]
 		t.lines[t.cursorRow-1] = prevLine + currLine
@@ -307,7 +274,6 @@ func (t *TextArea) backspace() {
 func (t *TextArea) moveUp() {
 	if t.cursorRow > 0 {
 		t.cursorRow--
-		// Adjust column if line is shorter
 		if t.cursorCol > len(t.lines[t.cursorRow]) {
 			t.cursorCol = len(t.lines[t.cursorRow])
 		}
@@ -319,7 +285,6 @@ func (t *TextArea) moveUp() {
 func (t *TextArea) moveDown() {
 	if t.cursorRow < len(t.lines)-1 {
 		t.cursorRow++
-		// Adjust column if line is shorter
 		if t.cursorCol > len(t.lines[t.cursorRow]) {
 			t.cursorCol = len(t.lines[t.cursorRow])
 		}
@@ -333,7 +298,6 @@ func (t *TextArea) moveLeft() {
 		t.cursorCol--
 		t.updateViewport()
 	} else if t.cursorRow > 0 {
-		// Move to end of previous line
 		t.cursorRow--
 		t.cursorCol = len(t.lines[t.cursorRow])
 		t.updateViewport()
@@ -347,7 +311,6 @@ func (t *TextArea) moveRight() {
 		t.cursorCol++
 		t.updateViewport()
 	} else if t.cursorRow < len(t.lines)-1 {
-		// Move to beginning of next line
 		t.cursorRow++
 		t.cursorCol = 0
 		t.updateViewport()
@@ -367,54 +330,39 @@ func (t *TextArea) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
-		// Handle special keys first
 		switch msg.String() {
 		case "ctrl+j":
 			t.newLine()
 			return t, nil
-
 		case "up", "ctrl+p":
 			t.moveUp()
 			return t, nil
-
 		case "down", "ctrl+n":
 			t.moveDown()
 			return t, nil
-
 		case "left":
 			t.moveLeft()
 			return t, nil
-
 		case "right":
 			t.moveRight()
 			return t, nil
-
 		case "delete", "ctrl+d":
 			t.deleteChar()
 			return t, nil
-
 		case "backspace", "ctrl+h":
 			t.backspace()
 			return t, nil
-
 		case "enter":
-			// Don't handle enter here - let the app decide
 			return t, nil
-
 		case "esc":
-			// Clear input on escape
 			t.Clear()
 			return t, nil
-
 		case "tab":
-			// Insert tab as spaces
 			for i := 0; i < 4; i++ {
 				t.insertChar(' ')
 			}
 			return t, nil
-
 		default:
-			// Handle text input - check if there's text in the key press
 			if msg.Text != "" {
 				for _, r := range msg.Text {
 					t.insertChar(r)
@@ -422,10 +370,7 @@ func (t *TextArea) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return t, nil
 			}
 		}
-		// All other keys fall through
-
 	case tea.WindowSizeMsg:
-		// Adjust to window size if needed
 		if t.width == 0 {
 			t.width = msg.Width
 			t.viewport.Width = msg.Width
@@ -437,9 +382,7 @@ func (t *TextArea) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		t.updateViewport()
 	}
 
-	// Update cursor (bubbles v1 still uses old Cmd type, so we ignore it)
 	t.cursor.Update(msg)
-
 	return t, nil
 }
 
@@ -448,10 +391,19 @@ func (t *TextArea) View() tea.View {
 	if !t.focus && t.Value() == "" {
 		return tea.NewView(t.style.Placeholder.Render(t.placeholder))
 	}
-
 	t.updateViewport()
 	content := t.viewport.View()
 	return tea.NewView(t.style.Border.Render(content))
+}
+
+// ViewString renders the textarea as a string
+func (t *TextArea) ViewString() string {
+	if !t.focus && t.Value() == "" {
+		return t.style.Placeholder.Render(t.placeholder)
+	}
+	t.updateViewport()
+	content := t.viewport.View()
+	return t.style.Border.Render(content)
 }
 
 // LineCount returns the number of lines
