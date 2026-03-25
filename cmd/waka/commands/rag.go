@@ -73,6 +73,16 @@ var ragMigrateCmd = &cobra.Command{
 	RunE:  runRAGMigrate,
 }
 
+// ragScrapeCmd scrapes web pages
+var ragScrapeCmd = &cobra.Command{
+	Use:   "scrape",
+	Short: "Scrape web pages",
+	Long:  `Scrape and index web pages for RAG search.`,
+	RunE:  runRAGScrape,
+}
+
+var ragWebURLs []string
+
 func init() {
 	rootCmd.AddCommand(ragCmd)
 
@@ -81,15 +91,21 @@ func init() {
 	ragCmd.AddCommand(ragStatusCmd)
 	ragCmd.AddCommand(ragClearCmd)
 	ragCmd.AddCommand(ragMigrateCmd)
+	ragCmd.AddCommand(ragScrapeCmd)
 
 	// Index flags
 	ragIndexCmd.Flags().StringVarP(&ragIndexDir, "index-dir", "i", "", "Index directory")
 	ragIndexCmd.Flags().IntVar(&ragChunkSize, "chunk-size", 500, "Chunk size in characters")
 	ragIndexCmd.Flags().IntVar(&ragChunkOverlap, "chunk-overlap", 50, "Chunk overlap in characters")
+	ragIndexCmd.Flags().StringSliceVar(&ragWebURLs, "web", []string{}, "Web URLs to scrape and index")
 
 	// Search flags
 	ragSearchCmd.Flags().IntVar(&ragTopK, "top-k", 10, "Number of initial search results")
 	ragSearchCmd.Flags().IntVar(&ragTopN, "top-n", 3, "Number of results after reranking")
+
+	// Scrape flags
+	ragScrapeCmd.Flags().StringSliceVar(&ragWebURLs, "url", []string{}, "Web URLs to scrape")
+	ragScrapeCmd.Flags().IntVar(&ragTopK, "max-pages", 50, "Maximum pages to scrape")
 }
 
 func getRAGConfig() (string, string, error) {
@@ -480,4 +496,70 @@ func formatSize(bytes int64) string {
 		return fmt.Sprintf("%.2f KB", float64(bytes)/KB)
 	}
 	return fmt.Sprintf("%d bytes", bytes)
+}
+
+func runRAGScrape(cmd *cobra.Command, args []string) error {
+	if len(ragWebURLs) == 0 {
+		return fmt.Errorf("no URLs provided. Use --url flag to specify URLs")
+	}
+
+	fmt.Println("🦅 Scraping web pages")
+	fmt.Println("====================")
+
+	ctx := context.Background()
+
+	// Load embedding model
+	fmt.Println("Loading embedding model...")
+	modelSpecs := rag.DefaultModelSpecs()
+	embedClient, err := loadModelForEmbedding(ctx, modelSpecs.EmbeddingModel)
+	if err != nil {
+		return fmt.Errorf("failed to load embedding model: %w", err)
+	}
+	defer embedClient.Unload(ctx)
+
+	// Create embedder
+	embedder, err := rag.NewEmbedder(embedClient)
+	if err != nil {
+		return err
+	}
+
+	// Create SQLite store
+	indexDir := ragIndexDir
+	if indexDir == "" {
+		cwd, _ := os.Getwd()
+		indexDir = filepath.Join(cwd, ".waka", "index")
+	}
+	sqlitePath := filepath.Join(indexDir, "index.db")
+	store, err := rag.NewSQLiteStore(sqlitePath)
+	if err != nil {
+		return fmt.Errorf("failed to create vector store: %w", err)
+	}
+	defer store.Close()
+
+	// Create indexer with web URLs
+	indexer, err := rag.NewIndexer(store, embedder, rag.IndexerConfig{
+		RootDir:    ".",
+		WebURLs:    ragWebURLs,
+		ModelSpecs: modelSpecs,
+		NumWorkers: 4,
+	})
+	if err != nil {
+		return err
+	}
+
+	// Index web pages
+	fmt.Printf("\nIndexing %d URLs...\n\n", len(ragWebURLs))
+	result, err := indexer.Index(ctx)
+	if err != nil {
+		return fmt.Errorf("indexing failed: %w", err)
+	}
+
+	fmt.Println("\n✅ Web scraping complete!")
+	fmt.Printf("  Pages scraped: %d\n", len(ragWebURLs))
+	fmt.Printf("  Chunks created: %d\n", result.ChunksCreated)
+	if len(result.Errors) > 0 {
+		fmt.Printf("  Errors: %d\n", len(result.Errors))
+	}
+
+	return nil
 }

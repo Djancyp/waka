@@ -3,6 +3,8 @@ package localai
 import (
 	"context"
 	"fmt"
+	"os"
+	"syscall"
 	"time"
 
 	"github.com/ardanlabs/kronk/sdk/kronk"
@@ -48,10 +50,10 @@ func DefaultConfig() Config {
 
 // Client wraps kronk for local AI inference
 type Client struct {
-	kronk      *kronk.Kronk
-	modelPath  models.Path
-	isLoaded   bool
-	modelName  string
+	kronk     *kronk.Kronk
+	modelPath models.Path
+	isLoaded  bool
+	modelName string
 }
 
 // NewClient creates a new local AI client
@@ -62,6 +64,51 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 
 	return client, nil
+}
+
+// suppressFD redirects OS-level fd 1 (stdout) and fd 2 (stderr) to /dev/null.
+// This silences C-level output from llama.cpp shared libraries that bypass
+// Go's os.Stdout pointer entirely.
+// Returns saved copies of the original fds so they can be restored.
+func suppressFD() (savedStdout int, savedStderr int, err error) {
+	null, err := os.Open(os.DevNull)
+	if err != nil {
+		return 0, 0, fmt.Errorf("suppressFD: open /dev/null: %w", err)
+	}
+	defer null.Close()
+
+	savedStdout, err = syscall.Dup(1)
+	if err != nil {
+		return 0, 0, fmt.Errorf("suppressFD: dup stdout: %w", err)
+	}
+
+	savedStderr, err = syscall.Dup(2)
+	if err != nil {
+		syscall.Close(savedStdout)
+		return 0, 0, fmt.Errorf("suppressFD: dup stderr: %w", err)
+	}
+
+	if err := syscall.Dup2(int(null.Fd()), 1); err != nil {
+		syscall.Close(savedStdout)
+		syscall.Close(savedStderr)
+		return 0, 0, fmt.Errorf("suppressFD: dup2 stdout: %w", err)
+	}
+
+	if err := syscall.Dup2(int(null.Fd()), 2); err != nil {
+		syscall.Close(savedStdout)
+		syscall.Close(savedStderr)
+		return 0, 0, fmt.Errorf("suppressFD: dup2 stderr: %w", err)
+	}
+
+	return savedStdout, savedStderr, nil
+}
+
+// restoreFD restores fd 1 and fd 2 to their original destinations.
+func restoreFD(savedStdout, savedStderr int) {
+	syscall.Dup2(savedStdout, 1)
+	syscall.Dup2(savedStderr, 2)
+	syscall.Close(savedStdout)
+	syscall.Close(savedStderr)
 }
 
 // Load downloads and loads the model
@@ -76,23 +123,30 @@ func (c *Client) LoadWithConfig(ctx context.Context, cfg Config) error {
 		return nil
 	}
 
-	logger.Info("LoadWithConfig: Starting model load")
-
 	// Install system (libraries + catalog + model)
 	mp, err := installSystem(ctx, cfg.ModelSpec)
 	if err != nil {
 		return fmt.Errorf("failed to install system: %w", err)
 	}
 
-	// Store model path
 	c.modelPath = mp
 
-	// Load model
 	logger.Debug("LoadWithConfig: Initializing kronk")
 
-	if err := kronk.Init(kronk.WithLogLevel(kronk.LogSilent)); err != nil {
-		logger.Error("LoadWithConfig: Failed to init kronk: %v", err)
-		return fmt.Errorf("failed to init kronk: %w", err)
+	// Suppress OS-level stdout+stderr around kronk.Init.
+	// llama.cpp writes load_backend lines directly to fd 1/2, bypassing Go.
+	savedOut, savedErr, fdErr := suppressFD()
+	if fdErr != nil {
+		logger.Error("LoadWithConfig: suppressFD before Init: %v", fdErr)
+	}
+	initErr := kronk.Init(kronk.WithLogLevel(kronk.LogSilent))
+	if fdErr == nil {
+		restoreFD(savedOut, savedErr)
+	}
+
+	if initErr != nil {
+		logger.Error("LoadWithConfig: Failed to init kronk: %v", initErr)
+		return fmt.Errorf("failed to init kronk: %w", initErr)
 	}
 
 	kronkCfg := model.Config{
@@ -104,7 +158,16 @@ func (c *Client) LoadWithConfig(ctx context.Context, cfg Config) error {
 		Log:           func(ctx context.Context, msg string, args ...any) {}, // Silent logger
 	}
 
+	// Suppress OS-level stdout+stderr around kronk.New.
+	savedOut, savedErr, fdErr = suppressFD()
+	if fdErr != nil {
+		logger.Error("LoadWithConfig: suppressFD before New: %v", fdErr)
+	}
 	c.kronk, err = kronk.New(kronkCfg)
+	if fdErr == nil {
+		restoreFD(savedOut, savedErr)
+	}
+
 	if err != nil {
 		logger.Error("LoadWithConfig: Failed to create kronk: %v", err)
 		return fmt.Errorf("failed to create kronk: %w", err)
@@ -112,7 +175,6 @@ func (c *Client) LoadWithConfig(ctx context.Context, cfg Config) error {
 
 	c.isLoaded = true
 
-	// Display model info (only to logger, not stdout)
 	info := c.kronk.ModelInfo()
 	logger.Info("LoadWithConfig: Model loaded successfully - Type: %s, Context: %d", info.Type, c.kronk.ModelConfig().ContextWindow)
 
@@ -120,10 +182,11 @@ func (c *Client) LoadWithConfig(ctx context.Context, cfg Config) error {
 }
 
 // installSystem installs libraries, catalog, and downloads the model.
-// Based on kronk-example pattern.
 func installSystem(ctx context.Context, modelSpec ModelSpec) (models.Path, error) {
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Minute)
 	defer cancel()
+
+	silentLogger := func(ctx context.Context, msg string, args ...any) {}
 
 	// Download libraries
 	libsInstance, err := libs.New(libs.WithVersion(defaults.LibVersion("")))
@@ -131,25 +194,47 @@ func installSystem(ctx context.Context, modelSpec ModelSpec) (models.Path, error
 		return models.Path{}, err
 	}
 
-	silentLogger := func(ctx context.Context, msg string, args ...any) {}
-	if _, err := libsInstance.Download(ctx, silentLogger); err != nil {
-		return models.Path{}, fmt.Errorf("unable to install llama.cpp: %w", err)
+	savedOut, savedErr, fdErr := suppressFD()
+	if fdErr != nil {
+		logger.Error("installSystem: suppressFD before libs.Download: %v", fdErr)
+	}
+	_, downloadErr := libsInstance.Download(ctx, silentLogger)
+	if fdErr == nil {
+		restoreFD(savedOut, savedErr)
 	}
 
-	// Download catalog (optional, for Jinja templates)
+	if downloadErr != nil {
+		return models.Path{}, fmt.Errorf("unable to install llama.cpp: %w", downloadErr)
+	}
+
+	// Download catalog
 	ctlg, err := catalog.New()
 	if err != nil {
 		return models.Path{}, fmt.Errorf("unable to create catalog system: %w", err)
 	}
 
-	if err := ctlg.Download(ctx); err != nil {
-		return models.Path{}, fmt.Errorf("unable to download catalog: %w", err)
+	savedOut, savedErr, fdErr = suppressFD()
+	if fdErr != nil {
+		logger.Error("installSystem: suppressFD before catalog.Download: %v", fdErr)
+	}
+	catalogErr := ctlg.Download(ctx)
+	if fdErr == nil {
+		restoreFD(savedOut, savedErr)
+	}
+
+	if catalogErr != nil {
+		return models.Path{}, fmt.Errorf("unable to download catalog: %w", catalogErr)
 	}
 
 	// Download model
 	mdls, err := models.New()
 	if err != nil {
 		return models.Path{}, fmt.Errorf("unable to create models: %w", err)
+	}
+
+	savedOut, savedErr, fdErr = suppressFD()
+	if fdErr != nil {
+		logger.Error("installSystem: suppressFD before model download: %v", fdErr)
 	}
 
 	var mp models.Path
@@ -161,7 +246,14 @@ func installSystem(ctx context.Context, modelSpec ModelSpec) (models.Path, error
 		mp, err = ctlg.DownloadModel(ctx, silentLogger, modelSpec.ModelID)
 
 	default:
+		if fdErr == nil {
+			restoreFD(savedOut, savedErr)
+		}
 		return models.Path{}, fmt.Errorf("modelSpec requires either SourceURL or ModelID")
+	}
+
+	if fdErr == nil {
+		restoreFD(savedOut, savedErr)
 	}
 
 	if err != nil {
@@ -217,7 +309,6 @@ func (c *Client) ChatStream(ctx context.Context, messages []model.D) (<-chan str
 		return nil, err
 	}
 
-	// Convert kronk stream to string stream
 	streamCh := make(chan string, 64)
 
 	go func() {
@@ -268,7 +359,6 @@ func (c *Client) Embeddings(ctx context.Context, d map[string]any) (*EmbeddingsR
 		return nil, err
 	}
 
-	// Convert kronk response to our format
 	result := &EmbeddingsResponse{
 		Data: make([]EmbeddingData, len(resp.Data)),
 	}
@@ -305,7 +395,6 @@ func (c *Client) Rerank(ctx context.Context, d map[string]any) (*RerankResponse,
 		return nil, err
 	}
 
-	// Convert response
 	result := &RerankResponse{
 		Results: make([]RerankResult, len(resp.Data)),
 	}
@@ -340,16 +429,24 @@ func (c *Client) Unload(ctx context.Context) error {
 		return nil
 	}
 
-	fmt.Println("\n🦅 Unloading model...")
-	logger.Debug("Unload: Unloading kronk model")
-	if err := c.kronk.Unload(ctx); err != nil {
+	logger.Info("Unload: Unloading model...")
+
+	savedOut, savedErr, fdErr := suppressFD()
+	if fdErr != nil {
+		logger.Error("Unload: suppressFD: %v", fdErr)
+	}
+	err := c.kronk.Unload(ctx)
+	if fdErr == nil {
+		restoreFD(savedOut, savedErr)
+	}
+
+	if err != nil {
 		logger.Error("Unload: Failed to unload model: %v", err)
 		return fmt.Errorf("failed to unload model: %w", err)
 	}
 
 	c.isLoaded = false
-	logger.Debug("Unload: Model unloaded successfully")
-	fmt.Println("  ✓ Model unloaded")
+	logger.Info("Unload: Model unloaded successfully")
 
 	return nil
 }
@@ -371,7 +468,6 @@ func (c *Client) GetSystemInfo() map[string]any {
 	}
 
 	info := c.kronk.SystemInfo()
-	// Convert map[string]string to map[string]any
 	result := make(map[string]any)
 	for k, v := range info {
 		result[k] = v

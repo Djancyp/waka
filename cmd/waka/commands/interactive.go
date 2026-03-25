@@ -11,7 +11,7 @@ import (
 	"github.com/yourorg/waka/internal/logger"
 	"github.com/yourorg/waka/pkg/tui"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
 )
@@ -62,7 +62,8 @@ func runTUIMode() error {
 	m := tui.New()
 
 	logger.Debug("runTUIMode: Creating tea program")
-	p := tea.NewProgram(m, tea.WithoutCatchPanics())
+
+	p := tea.NewProgram(m)
 
 	// Wire up p.Send() so the streaming goroutine can reach the event loop.
 	m.SetProgram(p)

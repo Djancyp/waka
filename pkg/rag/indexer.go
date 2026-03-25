@@ -20,6 +20,7 @@ import (
 	"github.com/yourorg/waka/internal/logger"
 	"github.com/yourorg/waka/pkg/rag/codegraph"
 	"github.com/yourorg/waka/pkg/rag/git"
+	"github.com/yourorg/waka/pkg/rag/web"
 )
 
 // Indexer indexes files for RAG
@@ -31,6 +32,7 @@ type Indexer struct {
 	chunkSize      int
 	chunkOverlap   int
 	numWorkers     int
+	webURLs        []string
 }
 
 // ModelSpecs holds model specifications for RAG
@@ -53,7 +55,8 @@ type IndexerConfig struct {
 	ChunkSize    int
 	ChunkOverlap int
 	ModelSpecs   ModelSpecs
-	NumWorkers   int // Number of concurrent workers (default: 4)
+	NumWorkers   int      // Number of concurrent workers (default: 4)
+	WebURLs      []string // URLs to scrape and index
 }
 
 // NewIndexer creates a new indexer
@@ -98,6 +101,7 @@ func NewIndexer(store Store, embedder *Embedder, cfg IndexerConfig) (*Indexer, e
 		chunkSize:    chunkSize,
 		chunkOverlap: chunkOverlap,
 		numWorkers:   numWorkers,
+		webURLs:      cfg.WebURLs,
 	}, nil
 }
 
@@ -242,6 +246,22 @@ func (i *Indexer) Index(ctx context.Context) (*IndexResult, error) {
 			allChunks = append(allChunks, fileChunk{path: "codegraph", chunks: codeGraphChunks})
 			result.ChunksCreated += len(codeGraphChunks)
 			fmt.Printf("Indexer: Indexed %d code graph chunks\n", len(codeGraphChunks))
+		}
+	}
+
+	// Phase 1.7: Scrape web pages if URLs provided
+	if len(i.webURLs) > 0 {
+		fmt.Printf("Indexer: Scraping %d web pages...\n", len(i.webURLs))
+		webChunks, err := i.scrapeWebPages(ctx)
+		if err != nil {
+			logger.Error("Indexer: Failed to scrape web pages: %v", err)
+			result.Errors = append(result.Errors, fmt.Sprintf("web scraping error: %v", err))
+		} else {
+			if len(webChunks) > 0 {
+				allChunks = append(allChunks, fileChunk{path: "web", chunks: webChunks})
+				result.ChunksCreated += len(webChunks)
+				fmt.Printf("Indexer: Indexed %d web page chunks\n", len(webChunks))
+			}
 		}
 	}
 
@@ -566,13 +586,19 @@ func convertGitDocs(gitDocs []*git.Document) []*Document {
 func (i *Indexer) buildCodeGraph(ctx context.Context) ([]*Document, error) {
 	analyzer := codegraph.NewCodeAnalyzer(i.rootDir)
 	
+	fmt.Println("Indexer: Analyzing code...")
 	graph, err := analyzer.Analyze(ctx)
 	if err != nil {
 		return nil, err
 	}
+	
+	fmt.Printf("Indexer: Found %d files, %d packages, %d relationships\n",
+		len(graph.Files), len(graph.Packages), len(graph.Relationships))
 
 	// Convert codegraph.Document to rag.Document
 	graphDocs := graph.ChunkGraph()
+	fmt.Printf("Indexer: Created %d code graph chunks\n", len(graphDocs))
+	
 	documents := make([]*Document, len(graphDocs))
 	for j, gd := range graphDocs {
 		documents[j] = &Document{
@@ -582,6 +608,35 @@ func (i *Indexer) buildCodeGraph(ctx context.Context) ([]*Document, error) {
 				FilePath:   gd.Metadata.FilePath,
 				IndexedAt:  gd.Metadata.IndexedAt,
 				ChunkIndex: gd.Metadata.ChunkIndex,
+			},
+		}
+	}
+
+	return documents, nil
+}
+
+// scrapeWebPages scrapes and chunks web pages
+func (i *Indexer) scrapeWebPages(ctx context.Context) ([]*Document, error) {
+	scraper := web.NewWebScraper(50, 1) // 50 pages max, depth 1
+	
+	pages, err := scraper.ScrapeMultiple(ctx, i.webURLs)
+	if err != nil {
+		return nil, err
+	}
+
+	// Chunk pages
+	webDocs := scraper.ChunkPages(pages, 2000)
+	
+	// Convert web.Document to rag.Document
+	documents := make([]*Document, len(webDocs))
+	for j, wd := range webDocs {
+		documents[j] = &Document{
+			ID:      wd.ID,
+			Content: wd.Content,
+			Metadata: DocumentMetadata{
+				FilePath:   wd.Metadata.FilePath,
+				IndexedAt:  wd.Metadata.IndexedAt,
+				ChunkIndex: wd.Metadata.ChunkIndex,
 			},
 		}
 	}

@@ -6,17 +6,18 @@ import (
 	"strings"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/ardanlabs/kronk/sdk/kronk"
 	"github.com/ardanlabs/kronk/sdk/kronk/model"
 	"github.com/ardanlabs/kronk/sdk/tools/defaults"
 	"github.com/ardanlabs/kronk/sdk/tools/libs"
 	"github.com/ardanlabs/kronk/sdk/tools/models"
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/bubbles/viewport"
 	"github.com/yourorg/waka/internal/logger"
 	"github.com/yourorg/waka/pkg/localai"
 	"github.com/yourorg/waka/pkg/rag"
+	"github.com/yourorg/waka/pkg/tui/textarea"
 )
 
 // Styles
@@ -36,14 +37,14 @@ var (
 			Padding(1, 0)
 
 	userMessageStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#00FF00")).
+				Foreground(lipgloss.Color("#2A9D8F")).
 				Bold(true)
 
 	assistantMessageStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.Color("#FFFFFF"))
 
 	reasoningStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#FF6B6B")).
+			Foreground(lipgloss.Color("#3B3B3B")).
 			Italic(true)
 
 	errorStyle = lipgloss.NewStyle().
@@ -65,7 +66,8 @@ type Message struct {
 // Model is the main TUI model.
 type Model struct {
 	messages      []Message
-	input         textinput.Model
+	input         *textarea.TextArea
+	viewport      viewport.Model
 	quitting      bool
 	width         int
 	height        int
@@ -74,15 +76,15 @@ type Model struct {
 	isLoading     bool
 	program       *tea.Program // set via SetProgram after tea.NewProgram
 	// RAG configuration
-	ragEnabled       bool
-	ragIndexDir      string
-	ragTopK          int
-	ragTopN          int
+	ragEnabled  bool
+	ragIndexDir string
+	ragTopK     int
+	ragTopN     int
 	// RAG cached models (loaded once, reused)
-	ragEmbedClient   *localai.Client
-	ragRerankClient  *kronk.Kronk
-	ragStore         *rag.VectorStore
-	ragIndexer       *rag.Indexer
+	ragEmbedClient  *localai.Client
+	ragRerankClient *kronk.Kronk
+	ragStore        *rag.VectorStore
+	ragIndexer      *rag.Indexer
 }
 
 // Messages
@@ -112,12 +114,6 @@ type (
 func New() *Model {
 	logger.Debug("TUI: Creating new model")
 
-	input := textinput.New()
-	input.Placeholder = "Type your message... (Ctrl+C to quit)"
-	input.Focus()
-	input.CharLimit = 0
-	input.Width = 0
-
 	cfg := localai.DefaultConfig()
 	client, err := localai.NewClient(cfg)
 	if err != nil {
@@ -126,6 +122,22 @@ func New() *Model {
 	} else {
 		logger.Debug("TUI: Local AI client created successfully")
 	}
+	inputStyle := textarea.Style{
+		Base:        lipgloss.NewStyle().Background(lipgloss.Color("#1F1F1F")),
+		Cursor:      lipgloss.NewStyle().Foreground(lipgloss.Color("#2A9D8F")).Bold(true),
+		Placeholder: lipgloss.NewStyle().Foreground(lipgloss.Color("#3B3B3B")),
+		Border:      lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#3B3B3B")),
+	}
+	// Create textarea
+	input := textarea.New()
+	input.SetPlaceholder("Type your message...")
+	input.SetWidth(60)
+	input.SetHeight(4)
+	input.SetStyle(inputStyle)
+	input.Focus()
+
+	// Create viewport for scrollable messages
+	vp := viewport.New(80, 20)
 
 	m := &Model{
 		messages: []Message{
@@ -134,14 +146,15 @@ func New() *Model {
 				Content: "🦅 Welcome to waka! Your local AI-powered CLI agent.\n⏳ Loading model...",
 			},
 		},
-		input:         input,
+		input:         &input,
+		viewport:      vp,
 		localAIClient: client,
 		isLoading:     true,
 		// RAG configuration
-		ragEnabled:  true,  // Enabled for codebase-aware chat
+		ragEnabled:  true, // Enabled for codebase-aware chat
 		ragIndexDir: ".waka/index",
-		ragTopK:     5,   // Fast search
-		ragTopN:     2,   // Fast rerank
+		ragTopK:     5, // Fast search
+		ragTopN:     2, // Fast rerank
 	}
 
 	logger.Debug("TUI: Model created successfully")
@@ -190,22 +203,49 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	logger.Debug("TUI Update: Received message type: %T", msg)
 
 	switch msg := msg.(type) {
-	case tea.KeyMsg:
-		logger.Debug("TUI Update: KeyMsg: %q", msg.String())
+	case tea.KeyPressMsg:
+		logger.Debug("TUI Update: KeyPressMsg: %q", msg.String())
 		switch msg.String() {
 		case "ctrl+c", "ctrl+d":
 			m.quitting = true
 			return m, tea.Quit
 		case "enter":
-			if m.input.Value() != "" && !m.isStreaming {
-				return m.submitMessage()
+			// Submit on enter if not multi-line (no shift or ctrl)
+			if m.input.Value() != "" && !m.isStreaming && m.input.LineCount() == 1 {
+				return m, m.submitMessage()
 			}
+		case "pgup":
+			// Scroll up in messages
+			m.viewport.ScrollUp(10)
+			return m, nil
+		case "pgdown":
+			// Scroll down in messages
+			m.viewport.ScrollDown(10)
+			return m, nil
+		case "home":
+			// Scroll to top
+			m.viewport.GotoTop()
+			return m, nil
+		case "end":
+			// Scroll to bottom
+			m.viewport.GotoBottom()
+			return m, nil
 		}
 
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		m.input.Width = msg.Width - 4
+		m.input.SetWidth(msg.Width - 4)
+		m.input.SetHeight(4) // Fixed height for textarea
+		// Update viewport size (reserve space for header and input)
+		viewportHeight := msg.Height - 8 // header (2) + input (4) + help (1) + spacing (1)
+		if viewportHeight < 5 {
+			viewportHeight = 5
+		}
+		m.viewport.Width = msg.Width - 4
+		m.viewport.Height = viewportHeight
+		// Auto-scroll to bottom on resize
+		m.viewport.GotoBottom()
 		return m, nil
 
 	case tickMsg:
@@ -226,7 +266,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				Content: "✓ Model loaded! Ready to chat.",
 			})
 			m.input.Focus()
-			
+
 			// Initialize RAG cache in background
 			if m.ragEnabled {
 				go m.initializeRAGCache()
@@ -256,11 +296,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
+		// Auto-scroll to bottom when receiving tokens
+		m.viewport.GotoBottom()
 		return m, nil
 
 	case streamDoneMsg:
 		logger.Debug("TUI Update: streamDoneMsg")
 		m.isStreaming = false
+		// Auto-scroll to bottom when streaming is done
+		m.viewport.GotoBottom()
 		return m, nil
 
 	case streamErrMsg:
@@ -281,17 +325,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// Let textinput handle everything else.
-	var cmd tea.Cmd
-	m.input, cmd = m.input.Update(msg)
-	return m, cmd
+	// Update textarea and capture the updated state
+	if updatedModel, _ := m.input.Update(msg); updatedModel != nil {
+		if updatedTextArea, ok := updatedModel.(*textarea.TextArea); ok {
+			m.input = updatedTextArea
+		}
+	}
+	return m, nil
 }
 
 // submitMessage adds the user message and kicks off the AI response.
-func (m *Model) submitMessage() (tea.Model, tea.Cmd) {
+func (m *Model) submitMessage() tea.Cmd {
 	content := m.input.Value()
 	logger.Debug("submitMessage: User input: %q", content)
-	m.input.SetValue("")
+	m.input.Clear()
 
 	m.messages = append(m.messages, Message{
 		Role:    "user",
@@ -303,12 +350,12 @@ func (m *Model) submitMessage() (tea.Model, tea.Cmd) {
 			Role:    "system",
 			Content: "⏳ Model is still loading, please wait...",
 		})
-		return m, nil
+		return nil
 	}
 
 	if m.localAIClient == nil || !m.localAIClient.IsLoaded() {
 		m.isStreaming = true
-		return m, simulateResponse(content)
+		return simulateResponse(content)
 	}
 
 	// Add empty assistant placeholder — the streaming goroutine will fill it.
@@ -319,7 +366,7 @@ func (m *Model) submitMessage() (tea.Model, tea.Cmd) {
 	m.isStreaming = true
 
 	// startStreamingCmd launches the goroutine and returns immediately (nil msg).
-	return m, m.startStreamingCmd(content)
+	return m.startStreamingCmd(content)
 }
 
 // startStreamingCmd returns a tea.Cmd that launches a goroutine.
@@ -425,23 +472,45 @@ When answering questions about code, refer to the relevant files and line number
 }
 
 // View renders the UI.
-func (m *Model) View() string {
+func (m *Model) View() tea.View {
 	if m.quitting {
-		return "Goodbye! 👋\n"
+		return tea.NewView("Goodbye! 👋\n")
 	}
 
-	var b strings.Builder
-	b.WriteString(m.renderHeader())
-	b.WriteString("\n\n")
-	b.WriteString(m.renderMessages())
-	b.WriteString("\n")
-	
-	// Only show input when model is loaded
+	// Render header
+	header := m.renderHeader()
+
+	// Render messages through viewport (scrollable area)
+	messagesContent := m.renderMessages()
+	m.viewport.SetContent(messagesContent)
+	messages := m.viewport.View()
+
+	// Render input area at the bottom (only when model is loaded)
+	var inputSection string
 	if !m.isLoading {
-		b.WriteString(m.renderInput())
+		inputSection = m.renderInput() + "\n" + helpStyle.Render("PgUp/PgDown: scroll • Ctrl+J: new line • Enter: send • Ctrl+C: quit")
 	}
-	
-	return b.String()
+
+	// Build layout: header + viewport messages + input (fixed at bottom)
+	var layout strings.Builder
+	layout.WriteString(header)
+	layout.WriteString("\n")
+	layout.WriteString(messages)
+	layout.WriteString("\n")
+	if !m.isLoading {
+		layout.WriteString(inputSection)
+	}
+
+	// Apply background color and fill the entire screen
+	viewContent := lipgloss.NewStyle().
+		Background(lipgloss.Color("#1F1F1F")).
+		Width(m.width).
+		Height(m.height).
+		Render(layout.String())
+
+	view := tea.NewView(viewContent)
+	view.AltScreen = true
+	return view
 }
 
 func (m *Model) renderHeader() string {
@@ -491,10 +560,10 @@ func wrapText(text string, maxWidth int) string {
 	if len(words) == 0 {
 		return text
 	}
-	
+
 	var lines []string
 	var currentLine string
-	
+
 	for _, word := range words {
 		testLine := currentLine
 		if testLine == "" {
@@ -502,7 +571,7 @@ func wrapText(text string, maxWidth int) string {
 		} else {
 			testLine = currentLine + " " + word
 		}
-		
+
 		if len(testLine) > maxWidth {
 			if currentLine != "" {
 				lines = append(lines, currentLine)
@@ -512,25 +581,24 @@ func wrapText(text string, maxWidth int) string {
 			currentLine = testLine
 		}
 	}
-	
+
 	if currentLine != "" {
 		lines = append(lines, currentLine)
 	}
-	
+
 	return strings.Join(lines, "\n")
 }
 
 func (m *Model) renderInput() string {
-	// Constrain input width to prevent overflow
+	// Constrain textarea width to prevent overflow
 	maxWidth := m.width - 4
 	if maxWidth < 20 {
 		maxWidth = 20
 	}
-	m.input.Width = maxWidth
-	
+	m.input.SetWidth(maxWidth)
+
 	inputView := m.input.View()
-	help := helpStyle.Render("\nCtrl+C to quit • Enter to send")
-	return inputView + help
+	return inputView.Content
 }
 
 // GetClient returns the local AI client.
@@ -607,9 +675,9 @@ func loadRerankModel(ctx context.Context, modelURL string) (*kronk.Kronk, error)
 func (m *Model) initializeRAGCache() {
 	ctx := context.Background()
 	modelSpecs := rag.DefaultModelSpecs()
-	
+
 	logger.Debug("RAG: Initializing cache...")
-	
+
 	// Load vector store
 	store, err := rag.NewVectorStore(m.ragIndexDir)
 	if err != nil {
@@ -621,7 +689,7 @@ func (m *Model) initializeRAGCache() {
 		return
 	}
 	m.ragStore = store
-	
+
 	// Load embedding model
 	embedClient, err := loadEmbeddingModel(ctx, modelSpecs.EmbeddingModel)
 	if err != nil {
@@ -629,13 +697,13 @@ func (m *Model) initializeRAGCache() {
 		return
 	}
 	m.ragEmbedClient = embedClient
-	
+
 	// Create embedder and indexer
 	embedder, err := rag.NewEmbedder(embedClient)
 	if err != nil {
 		return
 	}
-	
+
 	indexer, err := rag.NewIndexer(store, embedder, rag.IndexerConfig{
 		RootDir:    ".",
 		ModelSpecs: modelSpecs,
@@ -644,7 +712,7 @@ func (m *Model) initializeRAGCache() {
 		return
 	}
 	m.ragIndexer = indexer
-	
+
 	// Load rerank model
 	rerankClient, err := loadRerankModel(ctx, modelSpecs.RerankModel)
 	if err != nil {
@@ -653,7 +721,7 @@ func (m *Model) initializeRAGCache() {
 	}
 	m.ragRerankClient = rerankClient
 	indexer.SetRerankClient(rerankClient)
-	
+
 	logger.Debug("RAG: Cache initialized successfully")
 }
 
@@ -662,16 +730,16 @@ func (m *Model) searchRAGCached(ctx context.Context, query string) string {
 	if !m.ragEnabled || m.ragIndexer == nil {
 		return ""
 	}
-	
+
 	embedCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	
+
 	context, err := m.ragIndexer.SearchQuery(embedCtx, query, m.ragTopK, m.ragTopN)
 	if err != nil {
 		logger.Error("RAG: Search failed: %v", err)
 		return ""
 	}
-	
+
 	return context
 }
 
